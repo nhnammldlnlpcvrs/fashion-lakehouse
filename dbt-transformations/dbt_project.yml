@@ -1,0 +1,25 @@
+name: 'fashion_lakehouse_gold'
+version: '1.0.0'
+config-version: 2
+
+profile: 'fashion_lakehouse'
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+target-path: "target"
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+models:
+  fashion_lakehouse_gold:
+    gold:
+      +materialized: table
+      +file_format: delta
+      +tblproperties:
+        delta.autoOptimize.optimizeWrite: true
+        delta.autoOptimize.autoCompact: true
+
+vars:
+  silver_schema: silver
+  silver_table: fact_sales

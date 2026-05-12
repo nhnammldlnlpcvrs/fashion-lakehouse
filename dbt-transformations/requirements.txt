@@ -1,0 +1,2 @@
+dbt-spark==1.7.4
+dbt-core==1.7.14

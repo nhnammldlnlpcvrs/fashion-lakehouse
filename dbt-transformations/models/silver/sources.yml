@@ -1,0 +1,39 @@
+version: 2
+
+sources:
+  - name: silver_layer
+    schema: silver
+    tables:
+      - name: fact_sales
+        description: >
+          Denormalized fact table built from orders, order_items, payments,
+          products, and promotions. Contains cleaned data with cogs < price
+          validation, calculated discounts, and net revenue per line item.
+          Partitioned by order_date.
+
+        columns:
+          - name: order_id
+            description: Foreign key to orders
+          - name: order_date
+            description: Date the order was placed (partition column)
+          - name: customer_id
+            description: Foreign key to customers
+          - name: product_id
+            description: Foreign key to products
+          - name: quantity
+            description: Number of units ordered
+          - name: unit_price
+            description: Price per unit at time of order
+          - name: discount_amount
+            description: Calculated discount (from promotions or original value)
+          - name: net_revenue
+            description: quantity * unit_price - discount_amount
+          - name: line_cogs
+            description: quantity * cogs (cost of goods sold)
+          - name: gross_revenue
+            description: quantity * unit_price before discounts
+
+      - name: dim_customers
+        description: >
+          Cleaned customer dimension with null gender and age_group filled
+          to 'Unknown'.

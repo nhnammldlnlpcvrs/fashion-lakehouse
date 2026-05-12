@@ -1,0 +1,24 @@
+fashion_lakehouse:
+  target: dev
+  outputs:
+    dev:
+      type: spark
+      method: thrift
+      schema: gold
+      host: "{{ env_var('SPARK_THRIFT_HOST', 'spark') }}"
+      port: "{{ env_var('SPARK_THRIFT_PORT', '10000') | int }}"
+      server_side_parameters:
+        "spark.sql.extensions": "io.delta.sql.DeltaSparkSessionExtension"
+        "spark.sql.catalog.spark_catalog": "org.apache.spark.sql.delta.catalog.DeltaCatalog"
+      threads: 4
+
+    local_docker:
+      type: spark
+      method: thrift
+      schema: gold
+      host: spark
+      port: 10000
+      server_side_parameters:
+        "spark.sql.extensions": "io.delta.sql.DeltaSparkSessionExtension"
+        "spark.sql.catalog.spark_catalog": "org.apache.spark.sql.delta.catalog.DeltaCatalog"
+      threads: 2
