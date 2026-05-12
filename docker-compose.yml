@@ -1,0 +1,244 @@
+version: "3.8"
+
+services:
+  # ═══════════════════════════════════════════════════════════════
+  # Storage Layer — MinIO (S3-compatible for Delta Lake)
+  # ═══════════════════════════════════════════════════════════════
+  minio:
+    image: quay.io/minio/minio:RELEASE.2024-01-16T16-07-38Z
+    container_name: datathon-minio
+    hostname: minio
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_REGION: us-east-1
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - datathon-net
+
+  # Create lakehouse bucket on startup
+  minio-init:
+    image: quay.io/minio/mc:RELEASE.2024-01-18T07-33-44Z
+    container_name: datathon-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 minioadmin minioadmin;
+      mc mb --ignore-existing local/lakehouse;
+      mc mb --ignore-existing local/lakehouse/bronze;
+      mc mb --ignore-existing local/lakehouse/silver;
+      mc mb --ignore-existing local/lakehouse/gold;
+      mc mb --ignore-existing local/lakehouse/checkpoints;
+      echo 'MinIO buckets created successfully';
+      "
+    networks:
+      - datathon-net
+
+  # ═══════════════════════════════════════════════════════════════
+  # Messaging Layer — Apache Kafka
+  # ═══════════════════════════════════════════════════════════════
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.3
+    container_name: datathon-zookeeper
+    hostname: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - datathon-net
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.3
+    container_name: datathon-kafka
+    hostname: kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    networks:
+      - datathon-net
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.3
+    container_name: datathon-kafka-init
+    depends_on:
+      - kafka
+    entrypoint: >
+      /bin/bash -c "
+      echo 'Waiting for Kafka to be ready...';
+      cub kafka-ready -b kafka:9092 1 30;
+      echo 'Creating topics...';
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic raw_products --partitions 1 --replication-factor 1;
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic raw_customers --partitions 1 --replication-factor 1;
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic raw_geography --partitions 1 --replication-factor 1;
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic raw_promotions --partitions 1 --replication-factor 1;
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic raw_orders --partitions 3 --replication-factor 1;
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic raw_order_items --partitions 3 --replication-factor 1;
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic raw_payments --partitions 3 --replication-factor 1;
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic raw_returns --partitions 1 --replication-factor 1;
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic raw_reviews --partitions 1 --replication-factor 1;
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic raw_shipments --partitions 3 --replication-factor 1;
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic raw_inventory --partitions 1 --replication-factor 1;
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic raw_web_traffic --partitions 1 --replication-factor 1;
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic raw_sales --partitions 1 --replication-factor 1;
+      echo 'All topics created.';
+      kafka-topics --bootstrap-server kafka:9092 --list;
+      "
+    networks:
+      - datathon-net
+
+  # ═══════════════════════════════════════════════════════════════
+  # Processing Layer — Apache Spark
+  # ═══════════════════════════════════════════════════════════════
+  spark-master:
+    image: bitnami/spark:3.5.4
+    container_name: datathon-spark-master
+    hostname: spark
+    environment:
+      SPARK_MODE: master
+      SPARK_MASTER_HOST: spark
+      SPARK_RPC_AUTHENTICATION_ENABLED: "no"
+      SPARK_RPC_ENCRYPTION_ENABLED: "no"
+      SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED: "no"
+      SPARK_SSL_ENABLED: "no"
+      SPARK_DAEMON_MEMORY: 2g
+    ports:
+      - "8080:8080"
+      - "7077:7077"
+      - "4040:4040"
+    volumes:
+      - ./spark-processor/target:/opt/spark-apps
+      - ./data:/opt/data:ro
+      - spark_checkpoints:/opt/spark/checkpoints
+    networks:
+      - datathon-net
+
+  spark-worker:
+    image: bitnami/spark:3.5.4
+    container_name: datathon-spark-worker
+    hostname: spark-worker
+    depends_on:
+      - spark-master
+    environment:
+      SPARK_MODE: worker
+      SPARK_MASTER_URL: spark://spark:7077
+      SPARK_WORKER_MEMORY: 4g
+      SPARK_WORKER_CORES: 4
+      SPARK_RPC_AUTHENTICATION_ENABLED: "no"
+      SPARK_RPC_ENCRYPTION_ENABLED: "no"
+      SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED: "no"
+      SPARK_SSL_ENABLED: "no"
+    ports:
+      - "8081:8081"
+    volumes:
+      - ./spark-processor/target:/opt/spark-apps
+      - spark_worker_data:/opt/spark/work
+    networks:
+      - datathon-net
+
+  # ═══════════════════════════════════════════════════════════════
+  # Orchestration — Apache Airflow
+  # ═══════════════════════════════════════════════════════════════
+  airflow-postgres:
+    image: postgres:15-alpine
+    container_name: datathon-airflow-postgres
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - airflow_pgdata:/var/lib/postgresql/data
+    networks:
+      - datathon-net
+
+  airflow-init:
+    image: apache/airflow:2.8.2-python3.11
+    container_name: datathon-airflow-init
+    depends_on:
+      airflow-postgres:
+        condition: service_started
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-postgres:5432/airflow
+    entrypoint: >
+      /bin/bash -c "
+      airflow db init;
+      airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@datathon.local;
+      "
+    networks:
+      - datathon-net
+
+  airflow-webserver:
+    image: apache/airflow:2.8.2-python3.11
+    container_name: datathon-airflow-webserver
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    ports:
+      - "8082:8080"
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-postgres:5432/airflow
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      SPARK_HOME: /opt/spark
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./spark-processor/target:/opt/spark-apps:ro
+      - ./dbt-transformations:/opt/dbt
+    command: webserver
+    networks:
+      - datathon-net
+
+  airflow-scheduler:
+    image: apache/airflow:2.8.2-python3.11
+    container_name: datathon-airflow-scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-postgres:5432/airflow
+      SPARK_HOME: /opt/spark
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./spark-processor/target:/opt/spark-apps:ro
+      - ./dbt-transformations:/opt/dbt
+    command: scheduler
+    networks:
+      - datathon-net
+
+volumes:
+  minio_data:
+  spark_checkpoints:
+  spark_worker_data:
+  airflow_pgdata:
+
+networks:
+  datathon-net:
+    driver: bridge
